@@ -119,8 +119,19 @@ namespace DisplayMagician.GameLibraries
 
         public override bool IsRunning
         {
-            get
-            {
+            get => IsBigPictureRunning();
+        }
+
+        /// <summary>
+        /// Detects whether a Steam Big Picture window is currently open, regardless of whether
+        /// DisplayMagician launched it or the user opened it themselves (controller Guide button,
+        /// or the Big Picture button in the Steam client).
+        /// This is the single source of truth for Big Picture detection - both the <see cref="IsRunning"/>
+        /// instance property (used by the active Game Shortcut path) and the reactive BigPictureWatcher
+        /// call into it, so the window-enumeration logic is never duplicated.
+        /// </summary>
+        public static bool IsBigPictureRunning()
+        {
                 // Pre-collect PIDs → huge speed boost
                 var steamPids = Process.GetProcessesByName("steam").Select(p => p.Id).ToHashSet();
                 var helperPids = Process.GetProcessesByName("steamwebhelper").Select(p => p.Id).ToHashSet();
@@ -163,6 +174,38 @@ namespace DisplayMagician.GameLibraries
                 }, IntPtr.Zero);
 
                 return found;
+        }
+
+        /// <summary>
+        /// Returns true if the Steam client currently reports that a game is running.
+        /// Steam writes the running game's AppID to HKCU\Software\Valve\Steam\RunningAppID
+        /// (0 when no game is running). The reactive watcher uses this as a safety guard so it
+        /// never tears down the display topology while a game launched from within Big Picture is
+        /// still running (which could hard-lock a fullscreen game).
+        /// </summary>
+        public static bool IsSteamGameRunning()
+        {
+            try
+            {
+                using (RegistryKey steamKey = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
+                {
+                    if (steamKey == null)
+                        return false;
+
+                    object runningAppId = steamKey.GetValue("RunningAppID");
+                    if (runningAppId == null)
+                        return false;
+
+                    // RunningAppID is a DWORD; 0 means no game is currently running.
+                    return Convert.ToInt32(runningAppId) != 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                // If we can't read the registry for any reason, err on the side of caution and
+                // assume a game *might* be running so we don't revert underneath one.
+                logger.Warn(ex, $"SteamBigPicture/IsSteamGameRunning: Exception reading Steam RunningAppID registry value. Assuming a game may be running to stay safe.");
+                return true;
             }
         }
 

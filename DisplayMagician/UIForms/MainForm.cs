@@ -28,6 +28,12 @@ namespace DisplayMagician.UIForms
         private List<string> hotkeyDisplayProfiles = new List<string>() { };
         private List<string> hotkeyShortcuts = new List<string>() { };
 
+        // Reactive Big Picture profile switching (watcher + its tray toggle & pickers)
+        private BigPictureWatcher _bigPictureWatcher;
+        private ToolStripMenuItem _reactiveBigPictureToolStripMenuItem;
+        private ToolStripMenuItem _reactiveBigPictureProfileMenu;
+        private ToolStripMenuItem _reactiveBigPictureAudioMenu;
+
         private static readonly NLog.Logger logger = NLog.LogManager.GetCurrentClassLogger();
 
         public MainForm(Form formToOpen = null)
@@ -44,6 +50,10 @@ namespace DisplayMagician.UIForms
             // Update the system tray menus
             notifyIcon.Visible = true;
             notifyIcon.ContextMenuStrip = mainContextMenuStrip;
+
+            // Set up the reactive Big Picture watcher and its tray toggle before we build the menus
+            InitialiseBigPictureWatcher();
+
             RefreshNotifyIconMenus();
 
 
@@ -276,6 +286,19 @@ namespace DisplayMagician.UIForms
                 this.Hide();
                 e.Cancel = true;
             }
+            else
+            {
+                // Really closing - unhook the reactive Big Picture watcher cleanly.
+                try
+                {
+                    _bigPictureWatcher?.Dispose();
+                    _bigPictureWatcher = null;
+                }
+                catch (Exception ex)
+                {
+                    logger.Warn(ex, $"MainForm/OnFormClosing: Exception disposing the reactive Big Picture watcher.");
+                }
+            }
             base.OnFormClosing(e);
         }
 
@@ -482,6 +505,9 @@ namespace DisplayMagician.UIForms
                 }
             }
 
+            // Keep the reactive Big Picture picker submenus in sync with the current profiles/devices
+            RefreshReactiveBigPictureMenus();
+
             // Apply it by running the Application.DoEvents();
             Application.DoEvents();
 
@@ -573,6 +599,173 @@ namespace DisplayMagician.UIForms
         private void exitToolStripMenuItem_Click(object sender, EventArgs e)
         {
             exitApplication();
+        }
+
+        // ---- Reactive Big Picture profile switching --------------------------------------------
+
+        private void InitialiseBigPictureWatcher()
+        {
+            try
+            {
+                // Add the arm/disarm toggle to the system tray menu, just above the Exit item.
+                _reactiveBigPictureToolStripMenuItem = new ToolStripMenuItem("Switch profile on Big Picture")
+                {
+                    CheckOnClick = true,
+                    ToolTipText = "When enabled, DisplayMagician applies your chosen Display Profile whenever Steam Big Picture opens, and reverts when it closes."
+                };
+                _reactiveBigPictureToolStripMenuItem.Click += reactiveBigPictureToolStripMenuItem_Click;
+
+                // Submenu to pick which Display Profile to apply while Big Picture is up.
+                _reactiveBigPictureProfileMenu = new ToolStripMenuItem("Big Picture display profile");
+                // Submenu to (optionally) pick which audio device to switch to while Big Picture is up.
+                _reactiveBigPictureAudioMenu = new ToolStripMenuItem("Big Picture audio device");
+
+                int exitIndex = mainContextMenuStrip.Items.IndexOf(exitToolStripMenuItem);
+                if (exitIndex < 0)
+                    exitIndex = mainContextMenuStrip.Items.Count;
+                // Insert the toggle + pickers before the Exit item
+                mainContextMenuStrip.Items.Insert(exitIndex, _reactiveBigPictureAudioMenu);
+                mainContextMenuStrip.Items.Insert(exitIndex, _reactiveBigPictureProfileMenu);
+                mainContextMenuStrip.Items.Insert(exitIndex, _reactiveBigPictureToolStripMenuItem);
+
+                // Create the watcher, host it on this form (UI thread with the message pump), and let it
+                // refresh the tray menu whenever its state changes.
+                _bigPictureWatcher = new BigPictureWatcher(this);
+                _bigPictureWatcher.StateChanged += BigPictureWatcher_StateChanged;
+
+                // Arm it if the user previously enabled it (persisted setting). Don't re-persist here.
+                if (Program.AppProgramSettings.ReactiveBigPictureEnabled)
+                    _bigPictureWatcher.SetArmed(true, persist: false);
+
+                _reactiveBigPictureToolStripMenuItem.Checked = _bigPictureWatcher.IsArmed;
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, $"MainForm/InitialiseBigPictureWatcher: Could not set up the reactive Big Picture watcher.");
+            }
+        }
+
+        private void reactiveBigPictureToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (_bigPictureWatcher == null)
+                return;
+
+            bool wantArmed = _reactiveBigPictureToolStripMenuItem.Checked;
+
+            // Warn (but still allow) if there's no profile configured yet - it'll be a no-op until set.
+            if (wantArmed && string.IsNullOrWhiteSpace(Program.AppProgramSettings.ReactiveBigPictureProfileUUID))
+            {
+                logger.Warn($"MainForm/reactiveBigPictureToolStripMenuItem_Click: Reactive Big Picture switching was armed but no Display Profile is configured (ReactiveBigPictureProfileUUID is empty). It will do nothing until a profile is chosen in Settings.");
+            }
+
+            _bigPictureWatcher.SetArmed(wantArmed);
+            _reactiveBigPictureToolStripMenuItem.Checked = _bigPictureWatcher.IsArmed;
+        }
+
+        private void BigPictureWatcher_StateChanged()
+        {
+            // Marshalled to the UI thread by the watcher already, but guard anyway.
+            if (InvokeRequired)
+            {
+                BeginInvoke((System.Windows.Forms.MethodInvoker)BigPictureWatcher_StateChanged);
+                return;
+            }
+
+            if (_reactiveBigPictureToolStripMenuItem != null && _bigPictureWatcher != null)
+                _reactiveBigPictureToolStripMenuItem.Checked = _bigPictureWatcher.IsArmed;
+        }
+
+        /// <summary>
+        /// Rebuild the reactive Big Picture profile/audio picker submenus so they stay in sync with the
+        /// available Display Profiles and audio devices, showing a checkmark on the current selection.
+        /// </summary>
+        private void RefreshReactiveBigPictureMenus()
+        {
+            if (_reactiveBigPictureProfileMenu == null || _reactiveBigPictureAudioMenu == null)
+                return;
+
+            if (_reactiveBigPictureToolStripMenuItem != null && _bigPictureWatcher != null)
+                _reactiveBigPictureToolStripMenuItem.Checked = _bigPictureWatcher.IsArmed;
+
+            // --- Display Profile picker ---
+            _reactiveBigPictureProfileMenu.DropDownItems.Clear();
+            string selectedProfileUUID = Program.AppProgramSettings.ReactiveBigPictureProfileUUID;
+            foreach (ProfileItem profile in ProfileRepository.AllProfiles)
+            {
+                ToolStripMenuItem item = new ToolStripMenuItem(profile.Name)
+                {
+                    Tag = profile.UUID,
+                    Checked = profile.UUID.Equals(selectedProfileUUID),
+                    Enabled = profile.IsPossible
+                };
+                item.Click += reactiveBigPictureProfile_Click;
+                _reactiveBigPictureProfileMenu.DropDownItems.Add(item);
+            }
+
+            // --- Audio device picker (optional) ---
+            _reactiveBigPictureAudioMenu.DropDownItems.Clear();
+            ToolStripMenuItem noAudioItem = new ToolStripMenuItem("(Don't change audio device)")
+            {
+                Tag = "",
+                Checked = !Program.AppProgramSettings.ReactiveBigPictureChangeAudioDevice
+                          || string.IsNullOrWhiteSpace(Program.AppProgramSettings.ReactiveBigPictureAudioDevice)
+            };
+            noAudioItem.Click += reactiveBigPictureAudio_Click;
+            _reactiveBigPictureAudioMenu.DropDownItems.Add(noAudioItem);
+            try
+            {
+                if (ShortcutRepository.AudioController != null)
+                {
+                    string selectedAudio = Program.AppProgramSettings.ReactiveBigPictureAudioDevice;
+                    foreach (var device in ShortcutRepository.AudioController.GetPlaybackDevices(AudioSwitcher.AudioApi.DeviceState.Active | AudioSwitcher.AudioApi.DeviceState.Unplugged))
+                    {
+                        ToolStripMenuItem item = new ToolStripMenuItem(device.FullName)
+                        {
+                            Tag = device.FullName,
+                            Checked = Program.AppProgramSettings.ReactiveBigPictureChangeAudioDevice
+                                      && device.FullName.Equals(selectedAudio)
+                        };
+                        item.Click += reactiveBigPictureAudio_Click;
+                        _reactiveBigPictureAudioMenu.DropDownItems.Add(item);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, $"MainForm/RefreshReactiveBigPictureMenus: Could not enumerate audio devices for the reactive Big Picture picker.");
+            }
+        }
+
+        private void reactiveBigPictureProfile_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem item && item.Tag is string uuid)
+            {
+                Program.AppProgramSettings.ReactiveBigPictureProfileUUID = uuid;
+                Program.AppProgramSettings.SaveSettings();
+                logger.Info($"MainForm/reactiveBigPictureProfile_Click: Reactive Big Picture Display Profile set to '{item.Text}' ({uuid}).");
+                RefreshReactiveBigPictureMenus();
+            }
+        }
+
+        private void reactiveBigPictureAudio_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem item && item.Tag is string deviceFullName)
+            {
+                if (string.IsNullOrWhiteSpace(deviceFullName))
+                {
+                    Program.AppProgramSettings.ReactiveBigPictureChangeAudioDevice = false;
+                    Program.AppProgramSettings.ReactiveBigPictureAudioDevice = "";
+                    logger.Info($"MainForm/reactiveBigPictureAudio_Click: Reactive Big Picture audio switching disabled.");
+                }
+                else
+                {
+                    Program.AppProgramSettings.ReactiveBigPictureChangeAudioDevice = true;
+                    Program.AppProgramSettings.ReactiveBigPictureAudioDevice = deviceFullName;
+                    logger.Info($"MainForm/reactiveBigPictureAudio_Click: Reactive Big Picture audio device set to '{deviceFullName}'.");
+                }
+                Program.AppProgramSettings.SaveSettings();
+                RefreshReactiveBigPictureMenus();
+            }
         }
 
         private void cb_minimise_notification_area_CheckedChanged(object sender, EventArgs e)

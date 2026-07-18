@@ -58,6 +58,14 @@ namespace DisplayMagician
         private bool _upgradeToPrereleases = false;
         private bool _upgradeEnabled = true;
         private bool _installDesktopContextMenu = true;
+        // Reactive Big Picture profile switching (issue #417 reactive counterpart)
+        private bool _reactiveBigPictureEnabled = false;
+        private string _reactiveBigPictureProfileUUID = "";
+        private bool _reactiveBigPictureChangeAudioDevice = false;
+        private string _reactiveBigPictureAudioDevice = "";
+        private bool _reactiveBigPictureUseAsCommsAudioDevice = false;
+        private int _reactiveBigPictureActivateGraceMs = 2500;
+        private int _reactiveBigPictureRevertGraceMs = 2000;
         private int _lastMessageIdRead = 0;
         private List<int> _messagesToMonitor = new List<int>();
         private string _logLevel = NLog.LogLevel.Warn.ToString();
@@ -289,6 +297,64 @@ namespace DisplayMagician
             {
                 _applyProfileOnStartUUID = value;
             }
+        }
+
+        // ---- Reactive Big Picture profile switching ----------------------------------------
+        // When enabled, DisplayMagician watches for Steam Big Picture opening/closing that it did
+        // NOT launch itself (controller Guide button, or the Big Picture button in the Steam client)
+        // and applies/reverts the chosen Display Profile and audio device around it.
+
+        [DefaultValue(false)]
+        public bool ReactiveBigPictureEnabled
+        {
+            get => _reactiveBigPictureEnabled;
+            set => _reactiveBigPictureEnabled = value;
+        }
+
+        [DefaultValue("")]
+        public string ReactiveBigPictureProfileUUID
+        {
+            get => _reactiveBigPictureProfileUUID;
+            set => _reactiveBigPictureProfileUUID = value;
+        }
+
+        [DefaultValue(false)]
+        public bool ReactiveBigPictureChangeAudioDevice
+        {
+            get => _reactiveBigPictureChangeAudioDevice;
+            set => _reactiveBigPictureChangeAudioDevice = value;
+        }
+
+        [DefaultValue("")]
+        public string ReactiveBigPictureAudioDevice
+        {
+            get => _reactiveBigPictureAudioDevice;
+            set => _reactiveBigPictureAudioDevice = value;
+        }
+
+        [DefaultValue(false)]
+        public bool ReactiveBigPictureUseAsCommsAudioDevice
+        {
+            get => _reactiveBigPictureUseAsCommsAudioDevice;
+            set => _reactiveBigPictureUseAsCommsAudioDevice = value;
+        }
+
+        // Grace period (ms) that Big Picture must stay open before we apply the profile.
+        // Absorbs an accidental Guide press dismissed immediately.
+        [DefaultValue(2500)]
+        public int ReactiveBigPictureActivateGraceMs
+        {
+            get => _reactiveBigPictureActivateGraceMs;
+            set => _reactiveBigPictureActivateGraceMs = value;
+        }
+
+        // Grace period (ms) that Big Picture must stay closed before we revert.
+        // Absorbs title flicker during the topology change.
+        [DefaultValue(2000)]
+        public int ReactiveBigPictureRevertGraceMs
+        {
+            get => _reactiveBigPictureRevertGraceMs;
+            set => _reactiveBigPictureRevertGraceMs = value;
         }
 
         [DefaultValue(false)]

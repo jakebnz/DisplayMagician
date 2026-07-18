@@ -850,6 +850,50 @@ namespace DisplayMagician
             return false;
         }
 
+        /// <summary>
+        /// Sets the given playback device as the default (and optionally the default communications)
+        /// device, retrying until the device shows up as <see cref="DeviceState.Active"/>.
+        /// This handles the audio-endpoint race (issues #413/#418): when a Display Profile *enables a
+        /// display that was disconnected* (e.g. a TV), that display's audio endpoint does not exist in
+        /// Windows until the display is actually live, so switching audio synchronously right after the
+        /// profile change fails with "device not found". Callers should apply the profile first, then
+        /// call this, which polls for the endpoint to appear before switching.
+        /// </summary>
+        public static bool TrySetDefaultPlaybackDeviceWithRetry(string targetAudioDeviceFullName, bool alsoSetCommunications, int maxAttempts = 20, int delayBetweenAttemptsMs = 500)
+        {
+            if (_audioController == null || string.IsNullOrWhiteSpace(targetAudioDeviceFullName))
+                return false;
+
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                try
+                {
+                    CoreAudioDevice targetDevice = _audioController
+                        .GetPlaybackDevices(DeviceState.Active)
+                        .FirstOrDefault(device => device.FullName.Equals(targetAudioDeviceFullName, StringComparison.OrdinalIgnoreCase));
+
+                    if (targetDevice != null)
+                    {
+                        targetDevice.SetAsDefault();
+                        if (alsoSetCommunications)
+                            targetDevice.SetAsDefaultCommunications();
+
+                        logger.Info($"ShortcutRepository/TrySetDefaultPlaybackDeviceWithRetry: Set '{targetAudioDeviceFullName}' as the default{(alsoSetCommunications ? " and communications" : string.Empty)} playback device on attempt {attempt}/{maxAttempts}.");
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.Debug(ex, $"ShortcutRepository/TrySetDefaultPlaybackDeviceWithRetry: Attempt {attempt}/{maxAttempts} failed while setting '{targetAudioDeviceFullName}' as the default playback device.");
+                }
+
+                Thread.Sleep(delayBetweenAttemptsMs);
+            }
+
+            logger.Warn($"ShortcutRepository/TrySetDefaultPlaybackDeviceWithRetry: Unable to set '{targetAudioDeviceFullName}' as the default playback device after {maxAttempts} attempts. The audio endpoint may not have become available (display not live?).");
+            return false;
+        }
+
 
         public static RunShortcutResult RunShortcut(ShortcutItem shortcutToUse, ref CancellationToken cancelToken)
         {
