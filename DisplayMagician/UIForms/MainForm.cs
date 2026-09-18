@@ -33,6 +33,7 @@ namespace DisplayMagician.UIForms
         private ToolStripMenuItem _reactiveBigPictureToolStripMenuItem;
         private ToolStripMenuItem _reactiveBigPictureProfileMenu;
         private ToolStripMenuItem _reactiveBigPictureAudioMenu;
+        private ShutdownProfileGuard _shutdownGuard;
 
         private static readonly NLog.Logger logger = NLog.LogManager.GetCurrentClassLogger();
 
@@ -267,6 +268,31 @@ namespace DisplayMagician.UIForms
             }
 
 
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // Windows asks every top-level window (hidden ones included, so this works while we're
+            // minimised to the tray) for permission before ending the session. If the reactive Big
+            // Picture watcher currently has a profile applied we hold the shutdown here while we put
+            // the display topology back, otherwise the machine would boot up still in TV mode.
+            if (m.Msg == ShutdownProfileGuard.WM_QUERYENDSESSION && _shutdownGuard != null)
+            {
+                bool allow = _shutdownGuard.AllowShutdown(Handle, m.LParam);
+                // Note: deliberately not calling base.WndProc - WinForms would answer the message
+                // itself (via the SessionEnding event) and overwrite our result.
+                m.Result = allow ? new IntPtr(1) : IntPtr.Zero;
+                return;
+            }
+
+            // wParam tells us whether the session really is ending, or whether the shutdown was
+            // cancelled - in which case the guard needs to re-arm for next time.
+            if (m.Msg == ShutdownProfileGuard.WM_ENDSESSION && _shutdownGuard != null)
+            {
+                _shutdownGuard.HandleEndSession(Handle, m.WParam != IntPtr.Zero);
+            }
+
+            base.WndProc(ref m);
         }
 
         protected override void SetVisibleCore(bool value)
@@ -632,6 +658,10 @@ namespace DisplayMagician.UIForms
                 // refresh the tray menu whenever its state changes.
                 _bigPictureWatcher = new BigPictureWatcher(this);
                 _bigPictureWatcher.StateChanged += BigPictureWatcher_StateChanged;
+
+                // Guard against the machine being shut down while the Big Picture profile is applied -
+                // that topology would otherwise persist across the reboot. See ShutdownProfileGuard.
+                _shutdownGuard = new ShutdownProfileGuard(() => _bigPictureWatcher);
 
                 // Arm it if the user previously enabled it (persisted setting). Don't re-persist here.
                 if (Program.AppProgramSettings.ReactiveBigPictureEnabled)

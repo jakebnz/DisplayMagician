@@ -82,6 +82,12 @@ namespace DisplayMagician
         private ProfileItem _rollbackProfile = null;
         private string _rollbackAudioDeviceFullName = null;
 
+        // Set when something outside the state machine (currently the shutdown guard) has demanded an
+        // immediate revert. While this is set the normal "wait out the grace period / don't revert
+        // while a game is running" rules are bypassed - see RequestImmediateRevert.
+        private bool _immediateRevertRequested = false;
+        private Action _immediateRevertCallback = null;
+
         /// <summary>Raised (on the UI thread) whenever the watcher's armed state or applied state changes,
         /// so the caller can refresh the tray menu / notify icon.</summary>
         public event Action StateChanged;
@@ -109,6 +115,44 @@ namespace DisplayMagician
 
         /// <summary>True while a profile applied by the watcher is currently in effect.</summary>
         public bool HasAppliedProfile => _state == WatcherState.Active || _state == WatcherState.PendingRevert;
+
+        /// <summary>
+        /// Reverts a watcher-applied profile right now, bypassing the revert grace period and the
+        /// "never revert while a game is running" guard.
+        ///
+        /// This exists for the shutdown path (<see cref="ShutdownProfileGuard"/>): the machine is going
+        /// down anyway, so waiting out a grace period is pointless, and any game still running is about
+        /// to be closed by Windows regardless - whereas leaving the TV topology applied would persist
+        /// across the reboot and bring the machine back up with the desk monitors disconnected.
+        ///
+        /// Must be called on the UI thread. Returns true if a revert is now in flight - the caller
+        /// should keep holding the shutdown until <paramref name="onCompleted"/> fires - or false if
+        /// there was nothing to revert (in which case the callback is never invoked).
+        /// </summary>
+        public bool RequestImmediateRevert(Action onCompleted)
+        {
+            if (!HasAppliedProfile)
+                return false;
+
+            _immediateRevertRequested = true;
+            _immediateRevertCallback = onCompleted;
+
+            // Stop the normal state machine so no new evaluation re-enters while we tear down.
+            _debounceTimer.Stop();
+            _graceTimer.Stop();
+
+            if (_operationInProgress)
+            {
+                // An apply or revert is already running. Whichever it is, its completion handler will
+                // pick up the pending request and chain into (or finish) the revert for us.
+                logger.Info($"BigPictureWatcher/RequestImmediateRevert: An operation is already in progress; the revert will follow it.");
+                return true;
+            }
+
+            _state = WatcherState.PendingRevert;
+            BeginRevert();
+            return true;
+        }
 
         /// <summary>
         /// Arms or disarms the watcher globally (the tray toggle calls this). Persists the choice to
@@ -334,6 +378,15 @@ namespace DisplayMagician
             if (_operationInProgress)
                 return;
 
+            // A revert demanded from outside (shutdown) ignores the usual "is Big Picture back?" and
+            // "is a game running?" deferrals - it only ever retries until the semaphore frees up.
+            if (_immediateRevertRequested)
+            {
+                if (_state == WatcherState.PendingRevert)
+                    BeginRevert();
+                return;
+            }
+
             bool up;
             try
             {
@@ -465,6 +518,14 @@ namespace DisplayMagician
             _state = WatcherState.Active;
             RaiseStateChanged();
 
+            // If a shutdown came in while we were still applying, tear straight back down again.
+            if (_immediateRevertRequested)
+            {
+                _state = WatcherState.PendingRevert;
+                BeginRevert();
+                return;
+            }
+
             // Big Picture may have already closed while we were applying - re-evaluate on the next
             // tick (timestamp in the past means the debounce is treated as already elapsed).
             _lastWindowEventUtc = DateTime.MinValue;
@@ -524,6 +585,23 @@ namespace DisplayMagician
             // the next evaluation will pick it up.
             _state = _isTargetActive() ? WatcherState.Yielded : WatcherState.Idle;
             RaiseStateChanged();
+
+            // Let whoever demanded the revert (the shutdown guard) know the display is back to normal.
+            if (_immediateRevertRequested)
+            {
+                Action callback = _immediateRevertCallback;
+                _immediateRevertRequested = false;
+                _immediateRevertCallback = null;
+
+                try
+                {
+                    callback?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    logger.Warn(ex, $"BigPictureWatcher/OnRevertCompleted: Exception in the immediate-revert completion callback.");
+                }
+            }
         }
 
         private static ProfileItem ResolveTargetProfile()
